@@ -2,6 +2,13 @@
 
 All notable changes to Chromiacast are documented in this file.
 
+## Unreleased
+
+- TLS handshakes accept a receiver certificate in X.509 version 1, as LG webOS
+  TVs send it: the handshake signature is checked against the certificate's
+  public key, read with x509-parser, instead of through webpki, which takes only
+  version 3.
+
 ## 0.3.1 - 2026-09-03
 
 This release makes sender statistics notifications follow receiver feedback:
