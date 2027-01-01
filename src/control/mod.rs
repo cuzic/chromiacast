@@ -139,6 +139,16 @@ pub enum ControlEvent {
     ReceiverStatus(ReceiverStatus),
     /// A previously reported application disappeared or closed its transport.
     ApplicationStopped(CastApp),
+    /// A JSON message on a namespace this crate does not implement, such as
+    /// a receiver application's custom `urn:x-cast:` namespace.
+    AppMessage {
+        /// The namespace the message arrived on.
+        namespace: String,
+        /// The sender of the message: an application's transport ID.
+        source_id: String,
+        /// The parsed JSON payload.
+        payload: Value,
+    },
     /// The control task terminated.
     Closed(ControlCloseReason),
 }
@@ -554,6 +564,18 @@ impl CastConnection {
         )
         .await?;
         Ok(app)
+    }
+
+    /// Send a JSON message to a launched application on a custom namespace.
+    ///
+    /// Replies arrive as [`ControlEvent::AppMessage`] on [`Self::subscribe`].
+    pub async fn send_app_message(
+        &self,
+        app: &CastApp,
+        namespace: &str,
+        payload: Value,
+    ) -> Result<(), Error> {
+        self.send_fire(namespace, app.transport_id(), payload).await
     }
 
     /// Stop a launched application and close its virtual connection.
@@ -1100,6 +1122,16 @@ fn dispatch_json_message(
     event_sender: &broadcast::Sender<ControlEvent>,
 ) -> Result<(), Error> {
     if message.namespace != NS_RECEIVER && message.namespace != NS_WEBRTC {
+        if let Payload::String(payload) = &message.payload {
+            if let Ok(payload) = serde_json::from_str(payload) {
+                let _ = event_sender.send(ControlEvent::AppMessage {
+                    namespace: message.namespace,
+                    source_id: message.source_id,
+                    payload,
+                });
+                return Ok(());
+            }
+        }
         tracing::trace!(
             target: "chromiacast::control",
             namespace = %message.namespace,
@@ -1748,6 +1780,73 @@ mod tests {
             &events,
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_messages_go_both_ways_on_a_custom_namespace() {
+        const NS: &str = "urn:x-cast:example.app";
+        let (client, server) = tokio::io::duplex(4096);
+        let (client_read, client_write) = io::split(client);
+        let (server_read, server_write) = io::split(server);
+        let (command_sender, command_receiver) = mpsc::channel(4);
+        let (event_sender, mut events) = broadcast::channel(4);
+        let task = tokio::spawn(control_loop(
+            FramedReader::new(client_read),
+            FramedWriter::new(client_write),
+            command_receiver,
+            event_sender,
+        ));
+        let mut reader = FramedReader::new(server_read);
+        let mut writer = FramedWriter::new(server_write);
+
+        let (response_sender, response_receiver) = oneshot::channel();
+        command_sender
+            .send(ControlCommand::SendFire {
+                namespace: NS.into(),
+                destination: "app-transport".into(),
+                payload: serde_json::json!({"type": "hello"}),
+                response_sender,
+            })
+            .await
+            .unwrap();
+        response_receiver.await.unwrap().unwrap();
+        let sent = reader.read_message().await.unwrap();
+        assert_eq!(sent.namespace, NS);
+        assert_eq!(sent.destination_id, "app-transport");
+        assert_eq!(sent.source_id, SENDER_ID);
+        let Payload::String(sent) = sent.payload else {
+            panic!("app message was not JSON");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&sent).unwrap(),
+            serde_json::json!({"type": "hello"})
+        );
+
+        write_json_message(
+            &mut writer,
+            "app-transport",
+            SENDER_ID,
+            NS,
+            &serde_json::json!({"type": "key", "key": "ArrowUp"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            events.recv().await.unwrap(),
+            ControlEvent::AppMessage {
+                namespace: NS.into(),
+                source_id: "app-transport".into(),
+                payload: serde_json::json!({"type": "key", "key": "ArrowUp"}),
+            }
+        );
+
+        let (response_sender, response_receiver) = oneshot::channel();
+        command_sender
+            .send(ControlCommand::Close { response_sender })
+            .await
+            .unwrap();
+        response_receiver.await.unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[test]
