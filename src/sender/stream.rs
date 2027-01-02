@@ -16,6 +16,8 @@ use super::stats::StreamStatistics;
 
 const SENDER_REPORT_HISTORY: usize = 16;
 const MINIMUM_IN_FLIGHT_MEDIA_DURATION: Duration = Duration::from_millis(66);
+/// How long a packet is not sent again after it was queued, while no RTT is known.
+const RETRANSMIT_INTERVAL_WITHOUT_RTT: Duration = Duration::from_millis(20);
 
 /// Per-stream frame, retransmission, timing, and feedback state.
 pub(crate) struct StreamState {
@@ -62,6 +64,8 @@ struct PendingFrame {
     media_timestamp: Duration,
     duration: Option<Duration>,
     packets: Vec<RtpPacket>,
+    /// When each packet was last queued, to send it or again.
+    queued_at: Vec<Instant>,
 }
 
 struct QueuedPacket {
@@ -177,6 +181,7 @@ impl StreamState {
             frame_id,
             media_timestamp: frame.media_timestamp,
             duration: frame.duration,
+            queued_at: vec![Instant::now(); packets.len()],
             packets,
         });
 
@@ -306,35 +311,42 @@ impl StreamState {
     }
 
     /// Queue retransmissions for one NACK and return the packet count queued.
-    pub fn handle_nack(&mut self, frame_id: FrameId, packet_id: u16) -> usize {
+    ///
+    /// A packet queued less than one RTT ago is not queued again: the receiver
+    /// repeats its NACKs until the packet arrives, and queueing on each one fills
+    /// a slow link with copies until nothing new gets through (as Open Screen's
+    /// sender skips packets sent within the current round trip).
+    pub fn handle_nack(&mut self, frame_id: FrameId, packet_id: u16, now: Instant) -> usize {
         self.nack_count = self.nack_count.saturating_add(1);
+        let interval = self.current_rtt.unwrap_or(RETRANSMIT_INTERVAL_WITHOUT_RTT);
         let slot = frame_id.raw() as usize % MAX_UNACKED_FRAMES;
-        let Some(pending) = self.pending[slot].as_ref() else {
+        let Some(pending) = self.pending[slot].as_mut() else {
             return 0;
         };
         if pending.frame_id != frame_id {
             return 0;
         }
 
-        if crate::constants::ALL_PACKETS_LOST == packet_id {
-            let count = pending.packets.len();
-            self.retransmit_queue.extend(
-                pending
-                    .packets
-                    .iter()
-                    .cloned()
-                    .map(|packet| QueuedPacket { frame_id, packet }),
-            );
-            count
-        } else if let Some(packet) = pending.packets.get(packet_id as usize) {
+        let ids = if crate::constants::ALL_PACKETS_LOST == packet_id {
+            0..pending.packets.len()
+        } else if (packet_id as usize) < pending.packets.len() {
+            packet_id as usize..packet_id as usize + 1
+        } else {
+            return 0;
+        };
+        let mut count = 0;
+        for id in ids {
+            if now.saturating_duration_since(pending.queued_at[id]) < interval {
+                continue;
+            }
+            pending.queued_at[id] = now;
             self.retransmit_queue.push_back(QueuedPacket {
                 frame_id,
-                packet: packet.clone(),
+                packet: pending.packets[id].clone(),
             });
-            1
-        } else {
-            0
+            count += 1;
         }
+        count
     }
 
     /// Take a retransmission first, then a newly queued packet.
@@ -663,7 +675,7 @@ mod tests {
             .send_queue
             .iter()
             .all(|queued| queued.frame_id == gap));
-        assert_eq!(stream.handle_nack(second_complete, 0), 0);
+        assert_eq!(stream.handle_nack(second_complete, 0, later()), 0);
         assert!(stream
             .acknowledge_bitvector(
                 first,
@@ -675,6 +687,11 @@ mod tests {
             .is_empty());
     }
 
+    /// Past the retransmit interval from now.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(1)
+    }
+
     #[test]
     fn nack_queues_retransmit() {
         let mut stream = make_stream();
@@ -683,10 +700,30 @@ mod tests {
             .unwrap();
         while stream.next_packet().is_some() {}
 
-        assert_eq!(stream.handle_nack(id, 0), 1);
+        assert_eq!(stream.handle_nack(id, 0, later()), 1);
         let packet = stream.next_packet().unwrap();
         assert!(packet.retransmission);
         assert!(!packet.packet.data.is_empty());
+    }
+
+    #[test]
+    fn a_nack_repeated_within_the_round_trip_queues_nothing_more() {
+        let mut stream = make_stream();
+        let id = stream
+            .enqueue_frame(make_frame(FrameDependency::KeyFrame, 0))
+            .unwrap();
+        while stream.next_packet().is_some() {}
+
+        let t = later();
+        assert_eq!(stream.handle_nack(id, 0, Instant::now()), 0, "just sent");
+        assert_eq!(stream.handle_nack(id, 0, t), 1);
+        assert_eq!(stream.handle_nack(id, 0, t + Duration::from_millis(5)), 0, "queued already");
+        assert_eq!(
+            stream.handle_nack(id, crate::constants::ALL_PACKETS_LOST, t + Duration::from_millis(15)),
+            0,
+            "the whole frame lost, queued already"
+        );
+        assert_eq!(stream.handle_nack(id, 0, t + Duration::from_millis(30)), 1, "a round trip on");
     }
 
     #[test]
@@ -722,7 +759,7 @@ mod tests {
         stream
             .enqueue_frame(make_frame(FrameDependency::Delta, 10))
             .unwrap();
-        stream.handle_nack(id, 0);
+        stream.handle_nack(id, 0, later());
         let first = stream.next_packet().unwrap();
         assert!(first.retransmission);
         assert_eq!(first.packet.data[13], id.truncate());

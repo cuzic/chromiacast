@@ -556,7 +556,7 @@ fn process_feedback(
 
         for nack in &feedback.nacks {
             let frame_id = FrameId::expand(nack.frame_id.truncate(), checkpoint);
-            let packets_queued = stream.handle_nack(frame_id, nack.packet_id);
+            let packets_queued = stream.handle_nack(frame_id, nack.packet_id, StdInstant::now());
             emit_nonterminal(
                 event_sender,
                 SenderEvent::PacketRetransmission {
